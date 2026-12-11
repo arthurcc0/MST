@@ -278,6 +278,8 @@ def build_crop_coordinate_record(
     target_shape: tuple[int, int, int],
     processing_mode: str = "slice",
     step1_rot90_k: int = 0,
+    split_w_index: int | None = None,
+    split_method: str = "midline",
 ) -> dict:
     """Map step2b crops to voxel indices in the reference ``pre.nii.gz``.
 
@@ -290,6 +292,9 @@ def build_crop_coordinate_record(
         d_full = full_d_start + d
 
     When ``pad_*`` > 0, output voxels in the padded margin have no source voxel.
+
+    ``split_w_index`` is the first W voxel of the right breast (left keeps
+    ``[0, split_w_index)``). Default is geometric midline ``W // 2``.
     """
     W, H, D = (int(ref_shape[0]), int(ref_shape[1]), int(ref_shape[2]))
     # step2b CLI / DEFAULT_TARGET_SHAPE use (H, W, D); TorchIO tensors are (W, H, D).
@@ -299,14 +304,18 @@ def build_crop_coordinate_record(
         int(target_shape[2]),
     )
 
+    if split_w_index is None:
+        split_w_index = W // 2
+    split_w_index = max(1, min(int(split_w_index), W - 1))
+
     if side == "left":
-        split_crop_left, split_crop_right = 0, W // 2
+        split_crop_left, split_crop_right = 0, W - split_w_index
         split_w_start = 0
-        split_w = W - W // 2
+        split_w = split_w_index
     elif side == "right":
-        split_crop_left, split_crop_right = W // 2, 0
-        split_w_start = W // 2
-        split_w = W - W // 2
+        split_crop_left, split_crop_right = split_w_index, 0
+        split_w_start = split_w_index
+        split_w = W - split_w_index
     else:
         raise ValueError(f"side must be 'left' or 'right', got {side!r}")
 
@@ -337,6 +346,8 @@ def build_crop_coordinate_record(
         "ref_shape_D": D,
         "split_crop_left": split_crop_left,
         "split_crop_right": split_crop_right,
+        "split_w_index": split_w_index,
+        "split_method": split_method,
         "split_shape_W": split_w,
         "split_shape_H": H,
         "split_shape_D": D,

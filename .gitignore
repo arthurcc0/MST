@@ -85,6 +85,11 @@ auto_preprocessing
 # Misc local scripts / outputs
 map_testing.py
 inspect_columns.py
+# Local one-off Word report generators (paths / cohort specific)
+scripts/analysis/make_p3_winner_report.py
+scripts/analysis/make_plan_summary_table.py
+# Generated analysis reports (docx/png)
+results-pretrained-oldpenn-on-newpenn/reports/
 preprocessed_mapped_patient_info*.csv
 bi4-ann.csv
 mapped_patient_info.csv

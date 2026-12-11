@@ -16,6 +16,11 @@ For each kept exam this writes::
 only for laterality rows in the keep list (default: current train splits) and
 only for ``--images`` (default ``sub``; training never reads pre/post).
 
+L/R split uses the valley between the two peaks of the mask's W-axis
+pixel-count profile (smoothed). Falls back to geometric midline ``W // 2``
+when two peaks cannot be found or the valley sits too close to an edge.
+Use ``--lr-split midline`` to force the old geometric split.
+
 Writes ``crop_coordinates.csv`` under the output root with per-(patient, side)
 voxel ranges in the step1 ``pre.nii.gz`` space (TorchIO ``W, H, D``), so crops
 can be reproduced on the preprocessed (or upstream) volumes.
@@ -48,7 +53,8 @@ import numpy as np
 import pandas as pd
 import torch
 import torchio as tio
-from scipy.ndimage import rotate
+from scipy.ndimage import gaussian_filter1d, rotate
+from scipy.signal import find_peaks
 from scipy.stats import norm
 from tqdm import tqdm
 
@@ -368,6 +374,75 @@ def _side_subject_with_mask(side_subject: tio.Subject, mask_np: np.ndarray) -> t
     )
 
 
+def find_interbreast_split_w(
+    mask_3d: np.ndarray,
+    *,
+    min_edge_frac: float = 0.15,
+) -> tuple[int, str]:
+    """Split index along W from the valley between the two breast-mask peaks.
+
+    ``mask_3d`` is TorchIO spatial layout ``(W, H, D)``. The profile is the
+    foreground voxel count along W (a 1-D histogram of laterality). After
+    Gaussian smoothing, the two tallest peaks are taken and the split is the
+    argmin of the profile between them. Returns ``(split_w, method)`` where
+    ``method`` is ``"valley"`` or ``"midline_fallback"``. The right breast
+    starts at ``split_w`` (left keeps ``[0, split_w)``).
+    """
+    arr = np.asarray(mask_3d)
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim != 3:
+        raise ValueError(f"mask_3d must be (W, H, D), got shape {arr.shape}")
+
+    width = int(arr.shape[0])
+    midline = width // 2
+    if width < 16:
+        return midline, "midline_fallback"
+
+    profile = arr.astype(np.float64).sum(axis=(1, 2))
+    peak = float(profile.max())
+    if peak <= 0:
+        return midline, "midline_fallback"
+
+    profile = profile / peak
+    sigma = max(2.0, width / 128.0)
+    smoothed = gaussian_filter1d(profile, sigma=sigma)
+    min_distance = max(10, width // 10)
+    peaks, _ = find_peaks(smoothed, height=0.25, distance=min_distance)
+    if len(peaks) < 2:
+        peaks, _ = find_peaks(smoothed, distance=min_distance)
+    if len(peaks) < 2:
+        return midline, "midline_fallback"
+
+    top_two = np.argsort(smoothed[peaks])[-2:]
+    left_peak, right_peak = sorted(int(peaks[i]) for i in top_two)
+    # A mask profile is often a flat zero gap, not a sharp V. argmin would
+    # snap to the left edge of that plateau; take the median of near-floor
+    # samples so the cut sits in the inter-mammary cleft.
+    segment = smoothed[left_peak : right_peak + 1]
+    floor = float(segment.min())
+    span = float(segment.max()) - floor
+    tol = max(1e-6, 0.05 * span) if span > 0 else 1e-6
+    near = np.flatnonzero(segment <= floor + tol)
+    valley = left_peak + int(np.round(float(np.median(near))))
+
+    lo = int(round(min_edge_frac * width))
+    hi = width - lo
+    if valley < lo or valley > hi:
+        return midline, "midline_fallback"
+
+    return max(1, min(valley, width - 1)), "valley"
+
+
+def _lr_split_crop_amounts(width: int, split_w: int) -> dict[str, tuple[int, int, int, int, int, int]]:
+    """TorchIO Crop tuples: left keeps ``[0, split_w)``, right keeps ``[split_w, W)``."""
+    split_w = max(1, min(int(split_w), int(width) - 1))
+    return {
+        "left": (0, int(width) - split_w, 0, 0, 0, 0),
+        "right": (split_w, 0, 0, 0, 0, 0),
+    }
+
+
 def _process_case(
     path_dir: Path,
     in_root_str: str,
@@ -381,6 +456,7 @@ def _process_case(
     mask_cc_min_fraction: float = MASK_CC_MIN_FRACTION,
     keep_uids: frozenset | None = None,
     images: tuple = DEFAULT_IMAGES,
+    lr_split: str = "valley",
 ) -> list:
     """Process a single case. Returns a list of per-(image, side) stats records.
 
@@ -444,9 +520,13 @@ def _process_case(
 
         # ---- Per-side vertical crop: largest 3D mask CC + optional pre top extension ----
         width = pre_img.shape[1]
+        if lr_split == "midline" or mask_data.shape[0] != width:
+            split_w, split_method = width // 2, "midline"
+        else:
+            split_w, split_method = find_interbreast_split_w(mask_data)
         split_transforms = {
-            "right": tio.Crop((width // 2, 0, 0, 0, 0, 0)),
-            "left": tio.Crop((0, width // 2, 0, 0, 0, 0)),
+            side: tio.Crop(crop)
+            for side, crop in _lr_split_crop_amounts(width, split_w).items()
         }
         mask_label = tio.LabelMap(
             tensor=torch.from_numpy(mask_data).unsqueeze(0), affine=pre_img.affine
@@ -491,6 +571,8 @@ def _process_case(
                 target_shape=final_target,
                 processing_mode=mode,
                 step1_rot90_k=STEP1_ROT90_K,
+                split_w_index=split_w,
+                split_method=split_method,
             )
             if slab_params is not None:
                 slab_span = _slab_source_depth_span(ref_shape[2], **slab_params)
@@ -559,21 +641,21 @@ def _process_case(
                 )
 
                 if slab_params is None and gauss_params is None:
-                    final_transform = tio.Compose([crop_transforms[side], pad_transform])
-                    processed = final_transform(side_subject)
-                    del side_subject
+                final_transform = tio.Compose([crop_transforms[side], pad_transform])
+                processed = final_transform(side_subject)
+                del side_subject
 
-                    masked = (
-                        processed.image.data.squeeze().numpy()
-                        * processed.mask.data.squeeze().numpy()
-                    )
-                    out_dir = out_root / f"{patient_id}_{side}"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    tio.ScalarImage(
-                        tensor=torch.from_numpy(masked).unsqueeze(0),
-                        affine=processed.image.affine,
-                    ).save(out_dir / path_img.name)
-                    del processed, masked
+                masked = (
+                    processed.image.data.squeeze().numpy()
+                    * processed.mask.data.squeeze().numpy()
+                )
+                out_dir = out_root / f"{patient_id}_{side}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                tio.ScalarImage(
+                    tensor=torch.from_numpy(masked).unsqueeze(0),
+                    affine=processed.image.affine,
+                ).save(out_dir / path_img.name)
+                del processed, masked
                 else:
                     # Breast-crop H only; depth stays at the source D.
                     breast_cropped = crop_transforms[side](side_subject)
@@ -637,6 +719,8 @@ CROP_COORD_FIELDNAMES = [
     "ref_shape_D",
     "split_crop_left",
     "split_crop_right",
+    "split_w_index",
+    "split_method",
     "split_shape_W",
     "split_shape_H",
     "split_shape_D",
@@ -791,6 +875,7 @@ def main(
     mask_cc_min_fraction: float = MASK_CC_MIN_FRACTION,
     keep_uids: set[str] | None = None,
     images: tuple = DEFAULT_IMAGES,
+    lr_split: str = "valley",
 ) -> None:
     if not IN_DATA_ROOT.is_dir():
         raise FileNotFoundError(f"Input data root not found: {IN_DATA_ROOT}")
@@ -830,7 +915,7 @@ def main(
         f"Processing {len(patient_dirs)} cases. Output: {out_root}  [{mode_desc}]  "
         f"(workers={n_workers}, chunksize={max(1, int(pool_chunksize))}, "
         f"images={','.join(images)}, "
-        f"mask_cc_min_fraction={mask_cc_min_fraction})"
+        f"mask_cc_min_fraction={mask_cc_min_fraction}, lr_split={lr_split})"
     )
 
     # Bind the depth-dependent shape into the worker via partial so it survives
@@ -848,6 +933,7 @@ def main(
         mask_cc_min_fraction=mask_cc_min_fraction,
         keep_uids=keep_uids_fs,
         images=tuple(images),
+        lr_split=lr_split,
     )
     chunksize = max(1, int(pool_chunksize))
 
@@ -948,6 +1034,17 @@ if __name__ == "__main__":
         help='Reprocess even when output NIfTIs already exist.',
     )
     parser.add_argument(
+        '--lr-split',
+        choices=('valley', 'midline'),
+        default='valley',
+        help=(
+            "How to cut L/R along W. 'valley' (default) uses the trough "
+            "between the two peaks of the breast-mask pixel-count profile; "
+            "'midline' is geometric W//2. Valley falls back to midline when "
+            "two peaks cannot be found."
+        ),
+    )
+    parser.add_argument(
         '--mask-cc-min-fraction',
         type=float,
         default=MASK_CC_MIN_FRACTION,
@@ -1027,4 +1124,5 @@ if __name__ == "__main__":
         mask_cc_min_fraction=float(cli_args.mask_cc_min_fraction),
         keep_uids=keep_uids,
         images=tuple(cli_args.images),
+        lr_split=cli_args.lr_split,
     )

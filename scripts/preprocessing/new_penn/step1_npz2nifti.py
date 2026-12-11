@@ -16,7 +16,7 @@ Voxel spacing is pulled from ``dic_pre`` (PixelSpacing + SliceThickness /
 SpacingBetweenSlices). If unavailable we fall back to ``DEFAULT_SPACING``.
 
 The ``ROT90_K`` toggle mirrors what penn-preprocessed/step1npy2nift.py did so
-``step2b`` downstream (which uses ``width // 2`` to split L/R) sees the
+``step2b`` downstream (valley or midline L/R split along W) sees the
 expected orientation. Set ``ROT90_K = 0`` if your arrays are already correct.
 """
 

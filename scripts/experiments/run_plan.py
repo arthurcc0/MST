@@ -603,6 +603,19 @@ def execute(step: str, cmd: list[str], exp: Experiment, fold: int, machine: Mach
 # ---------------------------------------------------------------- status / summary
 
 
+def _ensemble_auc(frames: list[pd.DataFrame]) -> float:
+    """AUC of the mean score per UID (ensemble). Unique UIDs match concatenated AUC."""
+    pool = pd.concat(frames, ignore_index=True)
+    if "UID" not in pool.columns:
+        return float(roc_auc_score(pool["GT"], pool["NN_pred"]))
+    grouped = (
+        pool.assign(UID=pool["UID"].astype(str).str.strip())
+        .groupby("UID", as_index=False)
+        .agg(GT=("GT", "first"), NN_pred=("NN_pred", "mean"))
+    )
+    return float(roc_auc_score(grouped["GT"], grouped["NN_pred"]))
+
+
 def fold_state(machine: Machine, exp: Experiment, fold: int,
                exps: dict[str, Experiment] | None = None) -> dict:
     if exp.eval_from and exps is not None:
@@ -664,10 +677,15 @@ def experiment_row(machine: Machine, exp: Experiment, exps: dict[str, Experiment
         frames = [s["frames"][split] for s in states.values() if split in s.get("frames", {})]
         if len(frames) == len(exp.folds):
             pool = pd.concat(frames, ignore_index=True)
+            # Concatenated rows (val: one row per exam; test on a shared holdout: n_folds copies).
             row[f"{split}_auc_pooled"] = round(float(roc_auc_score(pool["GT"], pool["NN_pred"])), 4)
         for f, s in states.items():
             if split in s["aucs"]:
                 row[f"{split}_f{f}"] = round(s["aucs"][split], 4)
+        if len(frames) == len(exp.folds) and frames:
+            # Mean of per-fold scores per UID, then one AUC (ensemble). For val with unique
+            # UIDs this matches concat; for a shared test set it is the 5-fold average score.
+            row[f"{split}_auc_ensemble"] = round(_ensemble_auc(frames), 4)
     row["init_from"] = (
         exp.init_from["experiment"] if exp.init_from
         else (f"eval {exp.eval_from['experiment']}" if exp.eval_from else "")
@@ -688,7 +706,19 @@ def write_summary(machine: Machine, exps: list[Experiment], plan_dir: Path) -> p
     lead = [c for c in ("phase", "experiment", "status", "folds_trained", "folds_evaluated",
                         "val_auc_mean", "val_auc_std", "test_auc_mean", "test_auc_std",
                         "test_auc_pooled") if c in df.columns]
-    df = df[lead + [c for c in df.columns if c not in lead]]
+    rest = [c for c in df.columns if c not in lead]
+    ordered_rest: list[str] = []
+    for split in ("val", "test"):
+        fold_cols = sorted(
+            [c for c in rest if re.fullmatch(rf"{split}_f\d+", c)],
+            key=lambda c: int(c.rsplit("_f", 1)[1]),
+        )
+        ordered_rest.extend(fold_cols)
+        ens = f"{split}_auc_ensemble"
+        if ens in rest:
+            ordered_rest.append(ens)
+    ordered_rest.extend([c for c in rest if c not in ordered_rest])
+    df = df[lead + ordered_rest]
     df.to_csv(plan_dir / "summary.csv", index=False)
     try:
         df.to_excel(plan_dir / "summary.xlsx", index=False)
@@ -700,7 +730,7 @@ def write_summary(machine: Machine, exps: list[Experiment], plan_dir: Path) -> p
 def print_status(df: pd.DataFrame) -> None:
     cols = [c for c in ("phase", "experiment", "status", "folds_trained", "folds_evaluated",
                         "val_auc_mean", "val_auc_std", "test_auc_mean", "test_auc_std",
-                        "blocked_by")
+                        "test_auc_ensemble", "blocked_by")
             if c in df.columns]
     view = df[cols].copy()
     if "blocked_by" in view.columns:

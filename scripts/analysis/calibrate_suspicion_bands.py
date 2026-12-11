@@ -59,7 +59,7 @@ CLASS_COLORS = {
     "dcis": "#9467bd",
 }
 CLASS_ORDER = ["benign", "high risk", "dcis", "malignant"]
-DEFAULT_OUT_DIR = PROJECT_ROOT / "results-pretrained-oldpenn-on-newpenn"
+DEFAULT_OUT_DIR = PROJECT_ROOT / "results-pretrained-oldpenn-on-newpenn" / "suspicion_bands"
 BAND_CUTPOINT_COLORS = {
     "t_low": "#2ca02c",
     "t_mid": "#ff7f0e",
@@ -176,6 +176,7 @@ def _metrics_at_threshold(
     y_pred = y_score >= thr
     cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
     tn, fp, fn, tp = cm.ravel()
+    n = int(tn + fp + fn + tp)
     sens = tp / (tp + fn) if (tp + fn) else float("nan")
     spec = tn / (tn + fp) if (tn + fp) else float("nan")
     return {
@@ -183,10 +184,16 @@ def _metrics_at_threshold(
         "sensitivity": sens,
         "specificity": spec,
         "fpr": 1.0 - spec if not np.isnan(spec) else float("nan"),
+        "ppv": tp / (tp + fp) if (tp + fp) else float("nan"),
+        "npv": tn / (tn + fn) if (tn + fn) else float("nan"),
+        "accuracy": (tn + tp) / n if n else float("nan"),
         "tp": int(tp),
         "fp": int(fp),
         "tn": int(tn),
         "fn": int(fn),
+        "n": n,
+        "n_pos": int(tp + fn),
+        "n_neg": int(tn + fp),
     }
 
 
@@ -237,7 +244,68 @@ def print_confusion_matrix(
     print(f"  TN={tn}  FP={fp}  FN={fn}  TP={tp}")
     print(f"  Sensitivity (TPR): {sens:.3f}  ({tp}/{tp + fn})")
     print(f"  Specificity (TNR): {spec:.3f}  ({tn}/{tn + fp})")
+    print(f"  PPV:               {tp / (tp + fp) if (tp + fp) else float('nan'):.3f}  ({tp}/{tp + fp})")
+    print(f"  NPV:               {tn / (tn + fn) if (tn + fn) else float('nan'):.3f}  ({tn}/{tn + fn})")
     print(f"  Accuracy:          {acc:.3f}")
+    print()
+
+
+def _zero_fn_threshold(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    """Highest score threshold with no false negatives on this set (min malignant score)."""
+    y_true = np.asarray(y_true, dtype=int)
+    y_score = np.asarray(y_score, dtype=float)
+    pos = y_score[y_true == 1]
+    if len(pos) == 0:
+        return float("nan")
+    return float(np.min(pos))
+
+
+def operating_points_table(
+    df: pd.DataFrame,
+    thresholds: dict,
+    *,
+    split_name: str,
+    youden_thr: float,
+    no_fn_thr: float,
+) -> pd.DataFrame:
+    """PPV/NPV and confusion counts at band cuts, Youden, and val-calibrated no-FN."""
+    y_true = df["GT"].astype(int).to_numpy()
+    y_score = scores_for_bands(df["NN_pred"], thresholds).to_numpy(dtype=float)
+    flipped = bool(thresholds.get("scores_flipped", False))
+    points = [
+        ("t_low (not Very low)", thresholds["t_low"], "val FPR band"),
+        ("t_mid (Intermediate+High)", thresholds["t_mid"], "val FPR band"),
+        ("t_high (High)", thresholds["t_high"], "val FPR band"),
+        ("youden", youden_thr, "Youden J on val"),
+        ("no_fn", no_fn_thr, "TPR=1 on val (min val malignant score)"),
+    ]
+    rows = []
+    for name, thr, source in points:
+        if thr != thr:  # NaN
+            continue
+        m = _metrics_at_threshold(y_true, y_score, float(thr), scores_flipped=flipped)
+        rows.append(
+            {
+                "split": split_name,
+                "operating_point": name,
+                "threshold_source": source,
+                **m,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def print_operating_points(table: pd.DataFrame) -> None:
+    if table.empty:
+        return
+    cols = [
+        "split", "operating_point", "threshold", "sensitivity", "specificity",
+        "ppv", "npv", "tp", "fp", "tn", "fn",
+    ]
+    view = table[[c for c in cols if c in table.columns]]
+    print()
+    print("Operating points (PPV = TP/(TP+FP), NPV = TN/(TN+FN)):")
+    print(view.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
     print()
 
 
@@ -599,6 +667,67 @@ def plot_roc_with_suspicion_bands(
     print(f"ROC plot saved to {out_path}")
 
 
+def plot_roc_pooled_tests(
+    test_parts: list[tuple[str, pd.DataFrame]],
+    pooled_df: pd.DataFrame,
+    out_path: Path,
+    *,
+    cohort: str | None = None,
+    score_col: str = "score_oriented",
+) -> None:
+    """One ROC of concatenated tests, with each source's curve overlaid."""
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.plot([0, 1], [0, 1], linestyle="--", color="k", lw=1, alpha=0.6, zorder=1)
+
+    colors = plt.cm.tab10(np.linspace(0, 1, max(len(test_parts), 1)))
+    for i, (name, df) in enumerate(test_parts):
+        col = score_col if score_col in df.columns else "NN_pred"
+        y = df["GT"].to_numpy(dtype=int)
+        s = df[col].to_numpy(dtype=float)
+        fpr, tpr, _ = roc_curve(y, s)
+        ax.plot(
+            fpr,
+            tpr,
+            color=colors[i],
+            lw=1.4,
+            alpha=0.85,
+            label=f"{name} (n={len(df)}, AUC = {auc(fpr, tpr):.2f})",
+        )
+
+    col = score_col if score_col in pooled_df.columns else "NN_pred"
+    y_p = pooled_df["GT"].to_numpy(dtype=int)
+    s_p = pooled_df[col].to_numpy(dtype=float)
+    fpr_p, tpr_p, _ = roc_curve(y_p, s_p)
+    ax.plot(
+        fpr_p,
+        tpr_p,
+        color="0.15",
+        lw=2.6,
+        label=f"Pooled (n={len(pooled_df)}, AUC = {auc(fpr_p, tpr_p):.2f})",
+        zorder=5,
+    )
+
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("1 - Specificity (FPR)")
+    ax.set_ylabel("Sensitivity (TPR)")
+    title = "Pooled test ROC (per-model val cuts; tests concatenated)"
+    if cohort:
+        title += f"\n{cohort}"
+    ax.set_title(title, fontsize=11)
+    ax.grid(color="#dddddd", alpha=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(loc="lower right", fontsize=8, framealpha=0.9)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    print(f"Pooled test ROC saved to {out_path}")
+
+
 def plot_roc_cases_by_class(
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
@@ -699,6 +828,7 @@ def plot_score_distribution_by_class(
     split_name: str = "test",
     cohort: str | None = None,
     n_bins: int = 25,
+    draw_cutpoints: bool = True,
 ) -> None:
     """Overlaid binned histogram of oriented scores, one series per label class."""
     scores = scores_for_bands(df["NN_pred"], thresholds).to_numpy(dtype=float)
@@ -741,32 +871,33 @@ def plot_score_distribution_by_class(
                 ),
             )
 
-        cutpoints = [
-            ("t_low", "Very low | Low"),
-            ("t_mid", "Low | Intermediate"),
-            ("t_high", "Intermediate | High"),
-        ]
-        for key, band_label in cutpoints:
-            thr = thresholds[key]
-            color = BAND_CUTPOINT_COLORS[key]
-            ax.axvline(
-                thr,
-                color=color,
-                linestyle="--",
-                lw=1.2,
-                alpha=0.85,
-                zorder=4,
-            )
-            legend_handles.append(
-                Line2D(
-                    [0],
-                    [0],
+        if draw_cutpoints:
+            cutpoints = [
+                ("t_low", "Very low | Low"),
+                ("t_mid", "Low | Intermediate"),
+                ("t_high", "Intermediate | High"),
+            ]
+            for key, band_label in cutpoints:
+                thr = thresholds[key]
+                color = BAND_CUTPOINT_COLORS[key]
+                ax.axvline(
+                    thr,
                     color=color,
                     linestyle="--",
                     lw=1.2,
-                    label=f"{band_label} ({thr:.3g})",
+                    alpha=0.85,
+                    zorder=4,
                 )
-            )
+                legend_handles.append(
+                    Line2D(
+                        [0],
+                        [0],
+                        color=color,
+                        linestyle="--",
+                        lw=1.2,
+                        label=f"{band_label} ({thr:.3g})",
+                    )
+                )
         leg = ax.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.9)
         leg.set_zorder(100)
 
@@ -848,13 +979,102 @@ def load_predictions(
     return df
 
 
+def _source_label(test_csv: Path | None, explicit: str | None, index: int) -> str:
+    if explicit:
+        return str(explicit).strip()
+    if test_csv is not None:
+        return test_csv.parent.name
+    return f"source{index}"
+
+
+def _print_thresholds(thresholds: dict, *, source: str | None = None) -> None:
+    prefix = f"[{source}] " if source else ""
+    print(f"{prefix}Calibrated thresholds on val:")
+    print(f"  mode: {thresholds.get('mode')}")
+    print(f"  t_low  (Very low | Low):        {thresholds['t_low']:.6g}")
+    print(f"  t_mid  (Low | Intermediate):    {thresholds['t_mid']:.6g}")
+    print(f"  t_high (Intermediate | High):   {thresholds['t_high']:.6g}")
+    print(f"  val AUC: {thresholds['val_auc']:.3f}  n={thresholds['val_n']}  pos={thresholds['val_pos']}")
+    if thresholds.get("fallback"):
+        print(f"  note: used {thresholds['fallback']} fallback (ROC cuts were degenerate)")
+
+
+def _assign_pair(
+    val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    mode: str,
+    fpr_cuts: tuple[float, float, float],
+    tpr_cuts: tuple[float, float, float],
+    source: str,
+    dedupe_val: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    val_df = val_df.copy()
+    test_df = test_df.copy()
+    if dedupe_val and val_df["UID"].duplicated().any():
+        print(f"[{source}] Deduping val predictions:")
+        val_df = dedupe_uid_predictions(val_df)
+
+    thresholds = calibrate_thresholds(
+        val_df["GT"].to_numpy(),
+        val_df["NN_pred"].to_numpy(),
+        mode=mode,
+        fpr_cuts=fpr_cuts,
+        tpr_cuts=tpr_cuts,
+    )
+    _print_thresholds(thresholds, source=source)
+    y_val = val_df["GT"].to_numpy()
+    s_val = val_df["NN_pred"].to_numpy()
+    for label, key in [("t_low", "t_low"), ("t_mid", "t_mid"), ("t_high", "t_high")]:
+        m = _metrics_at_threshold(
+            y_val,
+            s_val,
+            thresholds[key],
+            scores_flipped=thresholds.get("scores_flipped", False),
+        )
+        print(
+            f"  at {label}: sens={m['sensitivity']:.3f} spec={m['specificity']:.3f} "
+            f"(FPR={m['fpr']:.3f})"
+        )
+
+    val_df["source"] = source
+    test_df["source"] = source
+    val_df["suspicion_band"] = assign_suspicion_bands(val_df["NN_pred"], thresholds)
+    test_df["suspicion_band"] = assign_suspicion_bands(test_df["NN_pred"], thresholds)
+    val_df["score_oriented"] = scores_for_bands(val_df["NN_pred"], thresholds)
+    test_df["score_oriented"] = scores_for_bands(test_df["NN_pred"], thresholds)
+    thresholds = {**thresholds, "source": source}
+    return val_df, test_df, thresholds
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Fit ROC-based suspicion-band thresholds on val and apply to test."
     )
     parser.add_argument("--cohort", type=str, default=None, help="Cohort tag in run folder names.")
-    parser.add_argument("--val-csv", type=Path, default=None, help="Pooled/deduped val predictions CSV.")
-    parser.add_argument("--test-csv", type=Path, default=None, help="Pooled test predictions CSV.")
+    parser.add_argument(
+        "--val-csv",
+        type=Path,
+        action="append",
+        default=None,
+        help=(
+            "Val predictions CSV. Repeat with --test-csv in matching order for "
+            "per-model cuts (one val/test pair per source)."
+        ),
+    )
+    parser.add_argument(
+        "--test-csv",
+        type=Path,
+        action="append",
+        default=None,
+        help="Test predictions CSV. Repeat in the same order as --val-csv.",
+    )
+    parser.add_argument(
+        "--source-name",
+        action="append",
+        default=None,
+        help="Optional label for each val/test pair (default: test CSV parent folder name).",
+    )
     parser.add_argument(
         "--folds",
         type=int,
@@ -938,8 +1158,11 @@ def main() -> None:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=DEFAULT_OUT_DIR,
-        help=f"Output directory (default: {DEFAULT_OUT_DIR}).",
+        default=None,
+        help=(
+            "Output directory. Default: "
+            f"{DEFAULT_OUT_DIR}/<cohort or predict>/"
+        ),
     )
     parser.add_argument(
         "--plot",
@@ -992,69 +1215,113 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    val_csvs = list(args.val_csv or [])
+    test_csvs = list(args.test_csv or [])
+    source_names = list(args.source_name or [])
+    if (val_csvs or test_csvs) and len(val_csvs) != len(test_csvs):
+        parser.error("Pass the same number of --val-csv and --test-csv paths, in matching order.")
+    if source_names and val_csvs and len(source_names) != len(val_csvs):
+        parser.error("Pass one --source-name per --val-csv / --test-csv pair.")
+    if not val_csvs and not args.cohort:
+        parser.error("Provide --val-csv/--test-csv pairs and/or --cohort.")
+
     cohort = args.cohort.strip() if args.cohort else None
     tag = cohort or "predict"
-    out_dir = args.out_dir
+    out_dir = Path(args.out_dir) if args.out_dir is not None else (DEFAULT_OUT_DIR / tag)
     out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Calibration outputs: {out_dir}")
 
-    val_df = load_predictions(
-        cohort=cohort,
-        split="val",
-        folds=args.folds,
-        results_root=args.results_root,
-        train_runs_root=args.train_runs_root,
-        csv_path=args.val_csv,
-        dedupe_uid=not args.no_dedupe_val,
-    )
-    if not args.no_dedupe_val and val_df["UID"].duplicated().any():
-        print("Deduping val predictions:")
-        val_df = dedupe_uid_predictions(val_df)
+    if val_csvs:
+        pair_specs = [
+            (
+                val_csvs[i],
+                test_csvs[i],
+                _source_label(test_csvs[i], source_names[i] if source_names else None, i),
+            )
+            for i in range(len(val_csvs))
+        ]
+    else:
+        pair_specs = [(None, None, tag)]
 
-    test_df = load_predictions(
-        cohort=cohort,
-        split="test",
-        folds=args.folds,
-        results_root=args.results_root,
-        train_runs_root=args.train_runs_root,
-        csv_path=args.test_csv,
-        dedupe_uid=False,
-    )
+    val_parts: list[pd.DataFrame] = []
+    test_parts: list[tuple[str, pd.DataFrame]] = []
+    threshold_rows: list[dict] = []
+    summary_parts: list[pd.DataFrame] = []
+    operating_parts: list[pd.DataFrame] = []
+    multi = len(pair_specs) > 1
 
-    y_val = val_df["GT"].to_numpy()
-    s_val = val_df["NN_pred"].to_numpy()
-    thresholds = calibrate_thresholds(
-        y_val,
-        s_val,
-        mode=args.mode,
-        fpr_cuts=tuple(args.fpr_cuts),
-        tpr_cuts=tuple(args.tpr_cuts),
-    )
-
-    print("Calibrated thresholds on val:")
-    print(f"  mode: {thresholds.get('mode')}")
-    print(f"  t_low  (Very low | Low):        {thresholds['t_low']:.6g}")
-    print(f"  t_mid  (Low | Intermediate):    {thresholds['t_mid']:.6g}")
-    print(f"  t_high (Intermediate | High):   {thresholds['t_high']:.6g}")
-    print(f"  val AUC: {thresholds['val_auc']:.3f}  n={thresholds['val_n']}  pos={thresholds['val_pos']}")
-    if thresholds.get("fallback"):
-        print(f"  note: used {thresholds['fallback']} fallback (ROC cuts were degenerate)")
-
-    for label, key in [("t_low", "t_low"), ("t_mid", "t_mid"), ("t_high", "t_high")]:
-        m = _metrics_at_threshold(
-            y_val,
-            s_val,
-            thresholds[key],
-            scores_flipped=thresholds.get("scores_flipped", False),
+    for i, (val_csv, test_csv, source) in enumerate(pair_specs):
+        val_df_i = load_predictions(
+            cohort=cohort,
+            split="val",
+            folds=args.folds,
+            results_root=args.results_root,
+            train_runs_root=args.train_runs_root,
+            csv_path=val_csv,
+            dedupe_uid=not args.no_dedupe_val,
         )
+        test_df_i = load_predictions(
+            cohort=cohort,
+            split="test",
+            folds=args.folds,
+            results_root=args.results_root,
+            train_runs_root=args.train_runs_root,
+            csv_path=test_csv,
+            dedupe_uid=False,
+        )
+        val_df_i, test_df_i, thresholds_i = _assign_pair(
+            val_df_i,
+            test_df_i,
+            mode=args.mode,
+            fpr_cuts=tuple(args.fpr_cuts),
+            tpr_cuts=tuple(args.tpr_cuts),
+            source=source,
+            dedupe_val=not args.no_dedupe_val,
+        )
+        if val_csv is not None:
+            thresholds_i["val_csv"] = str(val_csv)
+        if test_csv is not None:
+            thresholds_i["test_csv"] = str(test_csv)
+        threshold_rows.append(thresholds_i)
+        val_parts.append(val_df_i)
+        test_parts.append((source, test_df_i))
+        summary_parts.append(band_summary_table(val_df_i, split_name=f"val:{source}"))
+        summary_parts.append(band_summary_table(test_df_i, split_name=f"test:{source}"))
+
+        youden_thr = _youden_optimal_threshold(
+            val_df_i["GT"].to_numpy(),
+            val_df_i["score_oriented"].to_numpy(dtype=float),
+        )
+        no_fn_thr = _zero_fn_threshold(
+            val_df_i["GT"].to_numpy(),
+            val_df_i["score_oriented"].to_numpy(dtype=float),
+        )
+        print_confusion_matrix(
+            test_df_i,
+            thresholds_i,
+            split_name=f"test:{source}",
+            score_threshold=youden_thr,
+            threshold_source=f"val:{source}",
+        )
+        for split_name, frame in ((f"val:{source}", val_df_i), (f"test:{source}", test_df_i)):
+            operating_parts.append(
+                operating_points_table(
+                    frame,
+                    thresholds_i,
+                    split_name=split_name,
+                    youden_thr=youden_thr,
+                    no_fn_thr=no_fn_thr,
+                )
+            )
+
+    val_df = pd.concat(val_parts, ignore_index=True)
+    test_df = pd.concat([df for _, df in test_parts], ignore_index=True)
+    thresholds = threshold_rows[0]
+    if multi:
         print(
-            f"  at {label}: sens={m['sensitivity']:.3f} spec={m['specificity']:.3f} "
-            f"(FPR={m['fpr']:.3f})"
+            f"Pooled {len(pair_specs)} sources: val n={len(val_df)}  test n={len(test_df)}  "
+            f"test AUC={roc_auc_score(test_df['GT'], test_df['score_oriented']):.3f}"
         )
-
-    val_df = val_df.copy()
-    test_df = test_df.copy()
-    val_df["suspicion_band"] = assign_suspicion_bands(val_df["NN_pred"], thresholds)
-    test_df["suspicion_band"] = assign_suspicion_bands(test_df["NN_pred"], thresholds)
 
     merge_label = args.merge_label_table or args.merge_metadata
     if args.merge_metadata:
@@ -1062,23 +1329,25 @@ def main() -> None:
         datasplit_df = _load_datasplit(args.datasplit_csv)
         val_df = merge_predict_with_metadata(val_df, mapping_df, datasplit_df, deduped=True)
         test_df = merge_predict_with_metadata(test_df, mapping_df, datasplit_df, deduped=True)
+        test_parts = [
+            (name, merge_predict_with_metadata(df, mapping_df, datasplit_df, deduped=True))
+            for name, df in test_parts
+        ]
     if merge_label:
         print(f"Merging label-table columns from {args.label_table_xlsx}:")
         label_df = _load_label_table(args.label_table_xlsx)
         val_df = merge_label_table(val_df, label_df)
         test_df = merge_label_table(test_df, label_df)
+        test_parts = [(name, merge_label_table(df, label_df)) for name, df in test_parts]
 
     thresholds_path = out_dir / f"suspicion_thresholds_{tag}.json"
+    payload = (
+        {"band_labels": BAND_LABELS, "cohort": cohort, "sources": threshold_rows}
+        if multi
+        else {**thresholds, "band_labels": BAND_LABELS, "cohort": cohort}
+    )
     with open(thresholds_path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                **thresholds,
-                "band_labels": BAND_LABELS,
-                "cohort": cohort,
-            },
-            f,
-            indent=2,
-        )
+        json.dump(payload, f, indent=2)
     print(f"Thresholds saved to {thresholds_path}")
 
     val_out = out_dir / f"suspicion_bands_val_{tag}.csv"
@@ -1091,10 +1360,12 @@ def main() -> None:
     print(f"Test bands saved to {test_out}  (n={len(test_df)})")
     print(f"Pooled classification table: {pooled_out}  (n={len(test_df)})")
 
-    summary_parts = [
-        band_summary_table(val_df, split_name="val"),
-        band_summary_table(test_df, split_name="test"),
-    ]
+    summary_parts.extend(
+        [
+            band_summary_table(val_df, split_name="val"),
+            band_summary_table(test_df, split_name="test"),
+        ]
+    )
     summary = pd.concat(summary_parts, ignore_index=True)
     summary_path = out_dir / f"suspicion_bands_summary_{tag}.csv"
     summary.to_csv(summary_path, index=False)
@@ -1102,40 +1373,68 @@ def main() -> None:
     print()
     print(summary.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
 
-    print_confusion_matrix(
-        test_df,
-        thresholds,
-        split_name="test",
-        score_threshold=_youden_optimal_threshold(
-            y_val, scores_for_bands(val_df["NN_pred"], thresholds).to_numpy(dtype=float)
-        ),
-        threshold_source="val",
-    )
+    if operating_parts:
+        if not multi:
+            operating_parts.extend(
+                [
+                    operating_points_table(
+                        val_df,
+                        thresholds,
+                        split_name="val",
+                        youden_thr=youden_thr,
+                        no_fn_thr=no_fn_thr,
+                    ),
+                    operating_points_table(
+                        test_df,
+                        thresholds,
+                        split_name="test",
+                        youden_thr=youden_thr,
+                        no_fn_thr=no_fn_thr,
+                    ),
+                ]
+            )
+        op_table = pd.concat(operating_parts, ignore_index=True)
+        op_path = out_dir / f"operating_points_{tag}.csv"
+        op_table.to_csv(op_path, index=False)
+        print(f"Operating points saved to {op_path}")
+        print_operating_points(op_table[op_table["split"].isin(["val", "test"])] if not multi else op_table)
 
     if args.plot:
-        if "mapping_label" not in val_df.columns:
-            mapping_for_plot = _load_mapping(args.mapping_csv)
-            val_df = val_df.merge(mapping_for_plot, on="UID", how="left")
-            test_df = test_df.merge(mapping_for_plot, on="UID", how="left")
-
+        # Class-colored plots use mapping_label when already merged (--merge-metadata);
+        # otherwise class_labels_from_df falls back to GT (benign/malignant).
         plot_path = args.plot_out or (out_dir / f"roc_suspicion_bands_{tag}.png")
-        plot_roc_with_suspicion_bands(
-            val_df,
-            test_df,
-            thresholds,
-            summary,
-            plot_path,
-            cohort=cohort,
-            show_test_roc=not args.no_test_roc_on_plot,
-        )
+        if multi:
+            plot_roc_pooled_tests(
+                test_parts,
+                test_df,
+                plot_path,
+                cohort=cohort,
+            )
+        else:
+            plot_roc_with_suspicion_bands(
+                val_df,
+                test_df,
+                thresholds,
+                summary,
+                plot_path,
+                cohort=cohort,
+                show_test_roc=not args.no_test_roc_on_plot,
+            )
+        plot_thresholds = dict(thresholds)
+        plot_thresholds["scores_flipped"] = False
+        val_plot = val_df.copy()
+        test_plot = test_df.copy()
+        if "score_oriented" in val_plot.columns:
+            val_plot["NN_pred"] = val_plot["score_oriented"]
+            test_plot["NN_pred"] = test_plot["score_oriented"]
         if not args.no_plot_cases:
             cases_path = args.plot_cases_out or (
                 out_dir / f"roc_cases_by_class_{tag}.png"
             )
             plot_roc_cases_by_class(
-                val_df,
-                test_df,
-                thresholds,
+                val_plot,
+                test_plot,
+                plot_thresholds,
                 cases_path,
                 cohort=cohort,
                 show_test_roc=not args.no_test_roc_on_plot,
@@ -1145,11 +1444,12 @@ def main() -> None:
                 out_dir / f"score_dist_by_class_{tag}.png"
             )
             plot_score_distribution_by_class(
-                test_df,
-                thresholds,
+                test_plot,
+                plot_thresholds,
                 scores_path,
                 split_name="test",
                 cohort=cohort,
+                draw_cutpoints=not multi,
             )
         if not args.no_plot_brca and len(test_df):
             if "brca1" not in test_df.columns or "brca2" not in test_df.columns:
@@ -1162,8 +1462,8 @@ def main() -> None:
                     out_dir / f"roc_brca_cases_{tag}.png"
                 )
                 plot_roc_brca_cases(
-                    test_df,
-                    thresholds,
+                    test_plot,
+                    plot_thresholds,
                     brca_path,
                     cohort=cohort,
                 )
