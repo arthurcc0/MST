@@ -632,3 +632,20 @@ experiments:
       encoder_lr: 1.0e-6
       path_root_data: final_cropped_and_masked_slabs_n32_s3_o0
       slices: 32
+
+  # Future baseline #2: frozen hub DINOv3-B + trained MST fusion/head on new Penn
+  # (replaces random-head P8_zeroshot_v3_b). External zero-shot with
+  # model/original_ckpt/MST_DUKE.ckpt is also available once input format is matched.
+  - id: P8_hub_headonly_v3_b
+    phase: 8
+    enabled: false
+    description: Frozen hub DINOv3-B + trained fusion/head on new Penn (no old-Penn stage 1).
+    train:
+      model_name: DinoClassifierSliceV3
+      model_size: b
+      penn_split_csv: new_penn_datasplit_v5_holdoutF0.csv
+      unfreeze_encoder_blocks: 0
+      learning_rate: 1.0e-5
+      encoder_lr: 1.0e-6
+      path_root_data: final_cropped_and_masked_slabs_n32_s3_o0
+      slices: 32

@@ -161,6 +161,9 @@ def load_keep_uids(csv_paths: list[Path]) -> set[str]:
 
 
 def _load_mask_npz(path: Path) -> np.ndarray:
+    if path.suffix.lower() == ".npy":
+        arr = np.asarray(np.load(path, allow_pickle=True))
+        return (arr >= 0.5).astype(np.uint8)
     with np.load(path, allow_pickle=True) as npz:
         if MASK_KEY in npz.files:
             arr = np.asarray(npz[MASK_KEY])
@@ -489,6 +492,8 @@ def _process_case(
 
     mask_path = mask_dir / f"{patient_id}.npz"
     if not mask_path.is_file():
+        mask_path = mask_dir / f"{patient_id}.npy"
+    if not mask_path.is_file():
         return crop_records, stats_out
 
     try:
@@ -641,21 +646,21 @@ def _process_case(
                 )
 
                 if slab_params is None and gauss_params is None:
-                final_transform = tio.Compose([crop_transforms[side], pad_transform])
-                processed = final_transform(side_subject)
-                del side_subject
+                    final_transform = tio.Compose([crop_transforms[side], pad_transform])
+                    processed = final_transform(side_subject)
+                    del side_subject
 
-                masked = (
-                    processed.image.data.squeeze().numpy()
-                    * processed.mask.data.squeeze().numpy()
-                )
-                out_dir = out_root / f"{patient_id}_{side}"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                tio.ScalarImage(
-                    tensor=torch.from_numpy(masked).unsqueeze(0),
-                    affine=processed.image.affine,
-                ).save(out_dir / path_img.name)
-                del processed, masked
+                    masked = (
+                        processed.image.data.squeeze().numpy()
+                        * processed.mask.data.squeeze().numpy()
+                    )
+                    out_dir = out_root / f"{patient_id}_{side}"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    tio.ScalarImage(
+                        tensor=torch.from_numpy(masked).unsqueeze(0),
+                        affine=processed.image.affine,
+                    ).save(out_dir / path_img.name)
+                    del processed, masked
                 else:
                     # Breast-crop H only; depth stays at the source D.
                     breast_cropped = crop_transforms[side](side_subject)

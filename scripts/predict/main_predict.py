@@ -601,8 +601,15 @@ if __name__ == "__main__":
             flush=True,
         )
 
+    import json
+    import time
+
     test_loader = dm.test_dataloader()
     progress = tqdm(test_loader, mininterval=1.0 if get_attention else 0.1)
+    iter_times: list[float] = []
+    forward_times: list[float] = []
+    t_loop_start = time.perf_counter()
+    t_prev = t_loop_start
     for n, batch in enumerate(progress):
         logger.debug(f"Processing batch {n}, Keys: {list(batch.keys())}, Target: {batch.get('target', 'N/A')}, UID: {batch.get('uid', 'N/A')}")
         batch['source'] = batch['source'].to(device).float()
@@ -750,12 +757,17 @@ if __name__ == "__main__":
                 
         else:
             # Run prediction 
-            # path_out_dir = path_out/'embeddings-correct-fulldata'
-            # path_out_dir.mkdir(exist_ok=True, parents=True)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_fwd0 = time.perf_counter()
             pred, _, _, _ = run_pred(model, batch, save_attn=False, use_softmax=use_tta, use_tta=use_tta)
-            # pred = pred.detach().cpu()
-            # np.savez(path_out_dir/f"{uid}_pred.npz", pred=pred)
-            
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            forward_times.append(time.perf_counter() - t_fwd0)
+
+        t_now = time.perf_counter()
+        iter_times.append(t_now - t_prev)
+        t_prev = t_now
 
         pred_prob = torch.softmax(pred.cpu(), dim=-1)
         pred_binary = torch.argmax(pred_prob, dim=1)
@@ -771,6 +783,56 @@ if __name__ == "__main__":
             'NN': pred_binary[b].item(),
             'NN_pred': pred_scores[b].item()
         } for b in range(target.shape[0])] )
+
+    total_wall_s = time.perf_counter() - t_loop_start
+    if iter_times:
+        def _stats(arr: list[float]) -> dict:
+            a = np.asarray(arr, dtype=float)
+            return {
+                "n": int(len(a)),
+                "total_s": float(a.sum()),
+                "mean_s": float(a.mean()),
+                "std_s": float(a.std(ddof=1)) if len(a) > 1 else 0.0,
+                "median_s": float(np.median(a)),
+                "min_s": float(a.min()),
+                "max_s": float(a.max()),
+            }
+
+        timing_summary = {
+            "mode": "attention" if get_attention else ("embeddings" if save_embeddings else "predict"),
+            "device": str(device),
+            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+            "total_wall_s": float(total_wall_s),
+            "end_to_end_per_case": _stats(iter_times),
+            "forward_pass_per_case": _stats(forward_times) if forward_times else None,
+        }
+        e2e = timing_summary["end_to_end_per_case"]
+        logger.info(
+            "Inference timing (%s, n=%d): total=%.2fs | end-to-end=%.3f ± %.3fs/case "
+            "(median=%.3fs, min=%.3fs, max=%.3fs)",
+            timing_summary["mode"],
+            e2e["n"],
+            total_wall_s,
+            e2e["mean_s"],
+            e2e["std_s"],
+            e2e["median_s"],
+            e2e["min_s"],
+            e2e["max_s"],
+        )
+        if timing_summary["forward_pass_per_case"]:
+            fp = timing_summary["forward_pass_per_case"]
+            logger.info(
+                "Forward pass only (n=%d): mean=%.4f ± %.4fs/case (median=%.4fs, min=%.4fs, max=%.4fs)",
+                fp["n"],
+                fp["mean_s"],
+                fp["std_s"],
+                fp["median_s"],
+                fp["min_s"],
+                fp["max_s"],
+            )
+        timing_name = "inference_timing_attention.json" if get_attention else "inference_timing.json"
+        with open(path_out / timing_name, "w", encoding="utf-8") as f:
+            json.dump(timing_summary, f, indent=2)
 
     if get_segmentation:
         df_seg = pd.DataFrame(results_seg)
@@ -822,6 +884,20 @@ if __name__ == "__main__":
 
 
         # ------------------------------- ROC-AUC ---------------------------------
+        if df['GT'].nunique() < 2:
+            logger.info(
+                "Only one class present in GT (%s); skipping ROC-AUC plot. "
+                "Score range: min=%.4f, median=%.4f, max=%.4f; hit rate (NN==1): %d/%d (%.2f%%)",
+                df['GT'].unique().tolist(),
+                float(df['NN_pred'].min()),
+                float(df['NN_pred'].median()),
+                float(df['NN_pred'].max()),
+                int((df['NN'] == 1).sum()),
+                len(df),
+                100.0 * float((df['NN'] == 1).mean()) if len(df) else 0.0,
+            )
+            sys.exit(0)
+
         fig, axis = plt.subplots(ncols=1, nrows=1, figsize=(6,6)) 
         tprs, fprs, auc_val, thrs, opt_idx, cm = plot_roc_curve(df['GT'], df['NN_pred'], axis, fontdict=fontdict)
         fig.tight_layout()
