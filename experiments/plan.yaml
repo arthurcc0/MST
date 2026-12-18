@@ -18,7 +18,7 @@
 #
 # Splits:
 #   new_penn_datasplit_v5_holdoutF0.csv
-#   old_penn_datasplit_trainval.csv          # no old-Penn test; more stage-1 data
+#   old_penn_datasplit_trainval.csv          # no old-Penn test; 5-fold train/val
 #   joint_penn_datasplit_holdoutF0.csv       # old train+val grafted as extra train
 #
 # Templates: any string may use {field} from the experiment's train settings or
@@ -345,12 +345,28 @@ experiments:
   - id: P3_stage1_oldpenn_v3_{model_size}
     phase: 3
     enabled: true
-    description: Stage 1, DINOv3-{model_size}, n32 MIP.
-    grid: {model_size: [s, b, l]}
+    description: Stage 1, DINOv3-{model_size}, n32 MIP (s/l stay fold 0).
+    grid: {model_size: [s, l]}
     folds: [0]
     eval: false
     train:
       model_name: DinoClassifierSliceV3
+      penn_split_csv: old_penn_datasplit_trainval.csv
+      high_risk_policy: exclude
+      path_root_data: final_cropped_and_masked_slabs_n32_s3_o0
+      slices: 32
+
+  # Winner backbone: Stage 1 DINOv3-B on all 5 old-Penn trainval folds.
+  # Fold 0 already trained; run folds 1–4 on the cluster.
+  - id: P3_stage1_oldpenn_v3_b
+    phase: 3
+    enabled: true
+    description: Stage 1, DINOv3-B, n32 MIP (5-fold old-Penn trainval).
+    folds: [0, 1, 2, 3, 4]
+    eval: false
+    train:
+      model_name: DinoClassifierSliceV3
+      model_size: b
       penn_split_csv: old_penn_datasplit_trainval.csv
       high_risk_policy: exclude
       path_root_data: final_cropped_and_masked_slabs_n32_s3_o0

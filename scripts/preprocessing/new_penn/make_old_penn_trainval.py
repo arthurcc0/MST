@@ -1,9 +1,10 @@
 """Old-Penn train/val only (no test): more data for stage 1 and the joint graft.
 
 Uses unique exams from ``old_penn_datasplit_noNewPenn.csv`` (new-Penn patients
-already dropped). One patient-grouped 80/20 train/val (inner group 0 = val).
-``Fold=0`` on every row so stage 1 and ``make_joint_datasplit --old-source-fold 0``
-see a single split.
+already dropped). Patient-grouped 5-fold inner CV (no held-out old-Penn test):
+for each ``Fold=k``, ``Split=val`` is inner group ``k`` and the rest are train.
+Fold 0 matches the historical single-split CSV (inner group 0 = val).
+``make_joint_datasplit --old-source-fold 0`` should keep reusing fold 0.
 """
 
 from __future__ import annotations
@@ -48,22 +49,27 @@ def make_old_penn_trainval(
         random_state=RANDOM_STATE_INNER,
     )
     df["_inner"] = df[COL_PATIENT].astype(str).str.strip().map(inner)
-    df["Split"] = "train"
-    df.loc[df["_inner"] == 0, "Split"] = "val"
-    df["Fold"] = 0
-    df = df.drop(columns=["_stratum", "_inner"])
-    df["Malignant"] = pd.to_numeric(df["Malignant"]).astype("Int64")
+
+    parts: list[pd.DataFrame] = []
+    for fold in range(N_FOLDS):
+        part = df.drop(columns=["_stratum"]).copy()
+        part["Split"] = "train"
+        part.loc[part["_inner"] == fold, "Split"] = "val"
+        part["Fold"] = fold
+        parts.append(part.drop(columns=["_inner"]))
+    out = pd.concat(parts, ignore_index=True)
+    out["Malignant"] = pd.to_numeric(out["Malignant"]).astype("Int64")
 
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(output_csv, index=False)
+    out.to_csv(output_csv, index=False)
 
     print(f"Source:  {source_csv}")
-    print(f"Wrote:   {output_csv}  ({len(df)} unique exams, Fold=0 only)")
-    print(df.groupby("Split").size().to_string())
-    print("\nLabels by split:")
-    print(pd.crosstab(df["Split"], df[lab], margins=True).to_string())
-    return df
+    print(f"Wrote:   {output_csv}  ({out['UID'].nunique()} unique exams × {N_FOLDS} folds)")
+    print(out.groupby(["Fold", "Split"]).size().to_string())
+    print("\nLabels by fold/split:")
+    print(pd.crosstab([out["Fold"], out["Split"]], out[lab], margins=True).to_string())
+    return out
 
 
 def main() -> None:
