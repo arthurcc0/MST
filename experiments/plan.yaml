@@ -357,13 +357,17 @@ experiments:
       slices: 32
 
   # Winner backbone: Stage 1 DINOv3-B on all 5 old-Penn trainval folds.
-  # Fold 0 already trained; run folds 1–4 on the cluster.
+  # Train folds 1–4, then score each ckpt on that fold's old-Penn val
+  # (same high_risk exclude as training). Stage 2 still inits from fold 0.
   - id: P3_stage1_oldpenn_v3_b
     phase: 3
     enabled: true
     description: Stage 1, DINOv3-B, n32 MIP (5-fold old-Penn trainval).
     folds: [0, 1, 2, 3, 4]
-    eval: false
+    eval:
+      splits: [val]
+      high_risk_policy: exclude
+      dcis_policy: malignant
     train:
       model_name: DinoClassifierSliceV3
       model_size: b

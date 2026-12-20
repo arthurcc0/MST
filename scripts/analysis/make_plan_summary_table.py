@@ -266,6 +266,13 @@ def build_structured_rows(df: pd.DataFrame) -> list[dict]:
 
     # Phase 7 — Pretraining ablation (formerly Phase 8 in plan.yaml)
     banner("Phase 7 — Pretraining Ablation (Frozen DINOv3-B Recipe)")
+    from_exp(
+        "Phase 7",
+        "P3_stage1_oldpenn_v3_b",
+        "Stage 1 DINOv3-B (old-Penn val)",
+        "In-domain pretraining val; not BI-RADS 4",
+        "5-fold old-Penn trainval",
+    )
     from_exp("Phase 7", "P8_stage2_only_v3_b", "Stage 2 only (hub → BI-RADS 4)", "No pretraining stage", "")
     from_exp("Phase 7", "P8_stage1_only_v3_b", "Stage 1 only (pretraining → BI-RADS 4 val)", "Zero-shot transfer; no BI-RADS 4 FT", "")
     from_exp("Phase 7", "P3_staged_v3_b", "Both stages (pretraining → BI-RADS 4)", "Full staged recipe (from P3)", "Best overall", highlight=True)
